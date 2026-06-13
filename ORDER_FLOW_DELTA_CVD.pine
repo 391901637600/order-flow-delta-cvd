@@ -1,0 +1,1070 @@
+//@version=6
+strategy(
+     "Order Flow Delta + CVD Strategy v1",
+     "OFD CVD v1",
+     overlay = false,
+     format = format.volume,
+     precision = 0,
+     max_labels_count = 500,
+     max_lines_count = 20,
+     max_boxes_count = 20,
+     max_bars_back = 1000,
+     initial_capital = 100000,
+     pyramiding = 0,
+     process_orders_on_close = false,
+     calc_on_order_fills = true,
+     use_bar_magnifier = true,
+     default_qty_type = strategy.percent_of_equity,
+     default_qty_value = 1,
+     slippage = 1,
+     margin_long = 0,
+     margin_short = 0
+)
+
+// Strategy version of the lightweight v1 indicator. It keeps the single
+// footprint request and trades only closed-bar or confirmed signals.
+string assetProfile = input.string("Custom", "Asset profile", options = ["Custom", "NQ 5M"], tooltip = "Custom uses the inputs below. NQ 5M applies the built-in 5-minute NQ profile values internally while keeping sizing, leverage, lifeline, flat-entry, and TP/SL zone visibility editable.")
+int ticksPerRowInput = input.int(4, "Footprint ticks per row", minval = 1, tooltip = "Groups footprint price levels by this many ticks per row. Lower values show more detail but can be noisier.")
+string resetModeInput = input.string("Session", "CVD reset", options = ["Never", "Session", "Day", "Week"], tooltip = "Controls when cumulative volume delta restarts. Day is usually cleaner for index futures sessions.")
+string cvdSessionInput = input.session("1800-1700:1234567", "CVD session", tooltip = "Session used for CVD calculations and session resets. NQ 5M profile uses 18:00 to 17:00 exchange-style futures hours.")
+int displayBarsInput = input.int(80, "Show last candles", minval = 10, maxval = 160, tooltip = "Limits how many recent candles get footprint labels to keep the chart readable.")
+string textSizeInputSetting = input.string("Small", "Text size", options = ["Tiny", "Small", "Normal", "Large"], tooltip = "Size of footprint label text.")
+int highVolumeLengthInput = input.int(20, "High volume lookback", minval = 2, maxval = 200, tooltip = "Number of bars used to calculate normal volume for high-volume detection.")
+float highVolumeMultiplierInput = input.float(1.5, "High volume multiplier", minval = 1.0, maxval = 5.0, step = 0.1, tooltip = "A bar is high volume when volume is above its lookback average multiplied by this value.")
+bool highlightHighVolumeInput = input.bool(true, "Highlight high volume", tooltip = "Highlights candles where volume is unusually high compared with the lookback average.")
+bool showAbsorptionInput = input.bool(true, "Show absorption spots", tooltip = "Enables absorption detection in the footprint pane.")
+bool showAbsorptionOnChartInput = input.bool(true, "Show absorption on chart", tooltip = "Draws absorption markers on the price chart.")
+float absorptionDeltaMultiplierInput = input.float(1.2, "Absorption delta multiplier", minval = 0.5, maxval = 5.0, step = 0.1, tooltip = "Requires delta to be this many times larger than its recent average before absorption can qualify.")
+float absorptionMinDeltaShareInput = input.float(0.12, "Absorption min delta share", minval = 0.01, maxval = 1.0, step = 0.01, tooltip = "Minimum share of bar volume that must appear as delta. Higher values demand stronger imbalance.")
+float absorptionCloseRejectionInput = input.float(0.45, "Absorption close rejection", minval = 0.1, maxval = 0.9, step = 0.05, tooltip = "Requires the close to reject the extreme by this share of the candle range.")
+float absorptionMaxBodyShareInput = input.float(0.75, "Absorption max body share", minval = 0.1, maxval = 1.0, step = 0.05, tooltip = "Filters out candles with bodies larger than this share of the full range.")
+int absorptionMinScoreInput = input.int(80, "Absorption min score", minval = 1, maxval = 100, tooltip = "Minimum absorption score required for a signal. Higher values reduce signals and raise quality requirements.")
+bool absorptionRequireConfirmationInput = input.bool(false, "Require absorption confirmation", tooltip = "Waits for follow-through after the absorption candle before confirming the signal.")
+int absorptionConfirmationBarsInput = input.int(1, "Absorption confirmation bars", minval = 1, maxval = 10, tooltip = "Number of bars allowed for absorption confirmation.")
+bool showExhaustionInput = input.bool(true, "Show exhaustion spots", tooltip = "Enables exhaustion detection in the footprint pane.")
+bool showExhaustionOnChartInput = input.bool(true, "Show exhaustion on chart", tooltip = "Draws exhaustion markers on the price chart.")
+int exhaustionLookbackInput = input.int(12, "Exhaustion lookback", minval = 3, maxval = 100, tooltip = "Lookback used to judge whether price is making a local extreme for exhaustion.")
+float exhaustionDeltaWeaknessInput = input.float(0.7, "Exhaustion delta weakness", minval = 0.1, maxval = 1.5, step = 0.05, tooltip = "Requires delta to weaken below this share of recent delta. Lower values demand stronger exhaustion.")
+float exhaustionCloseRejectionInput = input.float(0.35, "Exhaustion close rejection", minval = 0.1, maxval = 0.9, step = 0.05, tooltip = "Requires the close to reject the extreme by this share of the candle range.")
+float exhaustionMaxBodyShareInput = input.float(0.75, "Exhaustion max body share", minval = 0.1, maxval = 1.0, step = 0.05, tooltip = "Filters out exhaustion candidates with bodies larger than this share of the full candle range.")
+int exhaustionMinScoreInput = input.int(70, "Exhaustion min score", minval = 1, maxval = 100, tooltip = "Minimum exhaustion score required for a signal. Higher values reduce signals and raise quality requirements.")
+bool exhaustionRequireCvdDivergenceInput = input.bool(false, "Require exhaustion CVD divergence", tooltip = "Requires price and CVD to diverge before exhaustion can qualify.")
+bool exhaustionRequireConfirmationInput = input.bool(false, "Require exhaustion confirmation", tooltip = "Waits for follow-through after the exhaustion candle before confirming the signal.")
+int exhaustionConfirmationBarsInput = input.int(1, "Exhaustion confirmation bars", minval = 1, maxval = 10, tooltip = "Number of bars allowed for exhaustion confirmation.")
+string exhaustionConfirmationModeInput = input.string("Hold extreme", "Exhaustion confirmation mode", options = ["Hold extreme", "Close past midpoint", "Break signal range"], tooltip = "Hold extreme preserves the current behavior. Close past midpoint and Break signal range require stronger reversal structure before confirmed exhaustion.")
+string exhaustionVpModeInput = input.string("Require reaction", "Exhaustion previous session VP", options = ["Off", "Require reaction"], tooltip = "Off ignores previous-session volume profile. Require reaction only allows exhaustion when price reacts near enabled previous-session levels.")
+bool exhaustionUseVpPocInput = input.bool(true, "Use previous session POC", tooltip = "Uses the previous session point of control as a reaction level for exhaustion filtering.")
+bool exhaustionUseVpValueAreaInput = input.bool(true, "Use previous session VAH/VAL", tooltip = "Uses previous session value area high and low as reaction levels for exhaustion filtering.")
+int sessionVpRowsInput = input.int(48, "Session VP rows", minval = 12, maxval = 120, tooltip = "Number of price rows used to approximate the previous session volume profile.")
+float sessionVpValueAreaPercentInput = input.float(70.0, "Session VP value area %", minval = 50.0, maxval = 99.0, step = 1.0, tooltip = "Percent of previous-session volume used to calculate VAH and VAL.")
+int sessionVpProximityTicksInput = input.int(8, "Session VP proximity ticks", minval = 1, maxval = 200, tooltip = "Maximum distance in ticks from a previous-session VP level to count as a reaction.")
+int sessionVpMaxBarsInput = input.int(2000, "Session VP max bars", minval = 100, maxval = 5000, tooltip = "Maximum bars kept for previous-session volume profile calculations.")
+bool showPreviousSessionVpLevelsInput = input.bool(true, "Show previous session VP levels", tooltip = "Draws previous-session POC, VAH, and VAL levels on the price chart when available.")
+string signalVwapFilterModeInput = input.string("Off", "Signal VWAP filter", options = ["Off", "Require VWAP extremes"], tooltip = "When enabled, bullish reversal signals must form at or below the lower VWAP band and bearish reversal signals at or above the upper VWAP band.")
+int signalVwapStdevLengthInput = input.int(100, "Signal VWAP stdev length", minval = 10, maxval = 1000, tooltip = "Lookback used to estimate VWAP band width from price distance to VWAP.")
+float signalVwapStdevMultiplierInput = input.float(1.0, "Signal VWAP stdev multiplier", minval = 0.1, maxval = 5.0, step = 0.1, tooltip = "VWAP band distance in standard deviations.")
+string signalLevelFilterModeInput = input.string("Off", "Signal key-level filter", options = ["Off", "Previous session extremes", "Current session extremes", "Previous or current session extremes"], tooltip = "Optional context filter using previous-session and current-session high/low levels tracked from the configured CVD session.")
+int signalLevelProximityTicksInput = input.int(8, "Signal key-level proximity ticks", minval = 1, maxval = 500, tooltip = "Maximum distance in ticks from a tracked session high/low to count as key-level context.")
+bool showFailedAbsorptionInput = input.bool(false, "Show failed absorption", tooltip = "Shows continuation markers when an absorption candle fails within the configured window.")
+int failedAbsorptionBarsInput = input.int(5, "Failed absorption bars", minval = 1, maxval = 50, tooltip = "Number of bars after absorption during which a break of the absorption candle can count as failure.")
+int failedAbsorptionBreakTicksInput = input.int(1, "Failed absorption break ticks", minval = 0, maxval = 100, tooltip = "Close must break the absorption candle extreme by this many ticks to count as failed absorption.")
+string strategyDirectionInput = input.string("Long and short", "Strategy direction", options = ["Long and short", "Long only", "Short only"], tooltip = "Controls which side the strategy is allowed to trade.")
+string strategySizingModeInput = input.string("Equity leverage", "Strategy sizing mode", options = ["Equity leverage", "Fixed contracts"], tooltip = "Equity leverage sizes from account equity and leverage. Fixed contracts multiplies the base order quantity by leverage.")
+float strategyOrderQtyInput = input.float(1.0, "Strategy base order quantity", minval = 0.01, step = 1.0, tooltip = "Used only in Fixed contracts mode. Effective quantity equals this value times strategy leverage.")
+int strategyLeverageInput = input.int(10, "Strategy leverage", minval = 1, maxval = 500, tooltip = "Equity leverage mode targets equity times this leverage divided by contract notional. It does not change TradingView margin settings.")
+bool strategyLongOnBuyAbsorptionInput = input.bool(true, "Strategy long on buy absorption", tooltip = "Allows long entries from buy absorption signals.")
+bool strategyLongOnSellingExhaustionInput = input.bool(true, "Strategy long on selling exhaustion", tooltip = "Allows long entries when selling pressure appears exhausted.")
+bool strategyShortOnSellAbsorptionInput = input.bool(true, "Strategy short on sell absorption", tooltip = "Allows short entries from sell absorption signals.")
+bool strategyShortOnBuyingExhaustionInput = input.bool(true, "Strategy short on buying exhaustion", tooltip = "Allows short entries when buying pressure appears exhausted.")
+bool strategyTradeExhaustionInput = input.bool(false, "Strategy trade exhaustion signals", tooltip = "Master switch for using exhaustion warnings as automated entries. Turning this off keeps exhaustion markers but blocks exhaustion-based entries.")
+bool strategyTradeFailedAbsorptionInput = input.bool(false, "Strategy trade failed absorption", tooltip = "Allows failed buy absorption to trigger shorts and failed sell absorption to trigger longs.")
+string strategyStopModeInput = input.string("Signal candle", "Strategy stop loss", options = ["Signal candle", "ATR", "Ticks", "Percent", "R multiple", "Off"], tooltip = "Chooses stop method. R multiple derives the stop from a non-R take-profit distance divided by the TP reward/risk value.")
+int strategyStopBufferTicksInput = input.int(2, "Strategy signal stop buffer ticks", minval = 0, maxval = 500, tooltip = "Extra ticks beyond the signal candle high/low when using Signal candle stop mode.")
+int strategyAtrLengthInput = input.int(14, "Strategy ATR length", minval = 1, maxval = 200, tooltip = "Number of bars used for Average True Range. ATR measures recent volatility and is shared by ATR stop and target modes.")
+float strategyStopAtrMultiplierInput = input.float(1.5, "Strategy SL ATR multiplier", minval = 0.1, maxval = 20.0, step = 0.1, tooltip = "Stop distance in ATRs. Example: ATR 40 points and multiplier 2.5 creates a 100-point stop.")
+int strategyStopLossTicksInput = input.int(20, "Strategy SL ticks", minval = 1, maxval = 10000, tooltip = "Stop distance in ticks when using Ticks stop mode.")
+float strategyStopLossPercentInput = input.float(0.5, "Strategy SL %", minval = 0.01, maxval = 100.0, step = 0.01, tooltip = "Stop distance as a percent of entry price when using Percent stop mode.")
+string strategyTakeProfitModeInput = input.string("R multiple", "Strategy take profit", options = ["R multiple", "ATR", "Ticks", "Percent", "Off"], tooltip = "Chooses target method. R multiple uses stop risk, ATR adapts to volatility, Ticks and Percent are fixed distances, Off removes the target.")
+float strategyRewardRiskInput = input.float(2.0, "Strategy TP reward/risk", minval = 0.1, maxval = 20.0, step = 0.1, tooltip = "Target as a multiple of stop risk when take profit mode is R multiple. Example: 2.0 targets twice the stop distance.")
+float strategyTakeProfitAtrMultiplierInput = input.float(2.0, "Strategy TP ATR multiplier", minval = 0.1, maxval = 20.0, step = 0.1, tooltip = "Target distance in ATRs. Example: ATR 40 points and multiplier 4 creates a 160-point target.")
+int strategyTakeProfitTicksInput = input.int(40, "Strategy TP ticks", minval = 1, maxval = 10000, tooltip = "Target distance in ticks when using Ticks take profit mode.")
+float strategyTakeProfitPercentInput = input.float(1.0, "Strategy TP %", minval = 0.01, maxval = 1000.0, step = 0.01, tooltip = "Target distance as a percent of entry price when using Percent take profit mode.")
+bool strategyExitOnOppositeSignalInput = input.bool(true, "Strategy exit on opposite signal", tooltip = "Closes an existing trade when an opposite signal appears.")
+bool strategyReverseOnOppositeSignalInput = input.bool(true, "Strategy reverse on opposite signal", tooltip = "Allows an opposite signal to close the current trade and enter the other direction.")
+bool strategyOnlyEnterWhenFlatInput = input.bool(false, "Strategy only enter when flat", tooltip = "When enabled, new strategy long/short entries are created only when no position is open. Opposite signals can still close a trade, but they will not reverse on the same bar.")
+int strategyMaxBarsInTradeInput = input.int(0, "Strategy max bars in trade (0 = off)", minval = 0, maxval = 500, tooltip = "Maximum bars to hold a trade. Use this to limit time exposure on lower timeframes; 0 disables the time exit.")
+bool strategyLifelineEnabledInput = input.bool(false, "Strategy lifeline", tooltip = "When enabled, closes the current position and blocks new entries after strategy equity drawdown from its peak reaches the limit.")
+string strategyLifelineModeInput = input.string("Percent of peak equity", "Strategy lifeline mode", options = ["Percent of peak equity", "Cash amount"], tooltip = "Percent mode uses drawdown from peak equity in percent. Cash amount mode uses the Strategy Tester account currency.")
+float strategyLifelineMaxDrawdownInput = input.float(30.0, "Strategy lifeline max drawdown", minval = 0.1, step = 0.1, tooltip = "Maximum allowed drawdown before the lifeline trips. Example: 30 means 30% in percent mode, or 30 account-currency units in cash mode.")
+bool strategySmartLifelineEnabledInput = input.bool(false, "Strategy smart lifeline", tooltip = "Adds adaptive protection without closing fresh losing trades immediately: breakeven protection after proven profit and optional cooldown after repeated closed losses.")
+float strategySmartBreakevenAfterRInput = input.float(1.0, "Strategy smart breakeven after R", minval = 0.1, maxval = 20.0, step = 0.1, tooltip = "Moves the active stop to breakeven only after favorable movement reaches this many initial-risk multiples. Example: 1.0 means protect after price reaches +1R.")
+int strategySmartBreakevenOffsetTicksInput = input.int(0, "Strategy smart breakeven offset ticks", minval = 0, maxval = 200, tooltip = "Extra ticks beyond entry when the smart breakeven stop activates. Use 0 for true breakeven.")
+int strategySmartLossStreakPauseInput = input.int(0, "Strategy smart loss streak pause", minval = 0, maxval = 20, tooltip = "Number of consecutive closed losing trades that triggers a pause in new entries. Use 0 to disable the loss-streak pause.")
+int strategySmartCooldownBarsInput = input.int(288, "Strategy smart cooldown bars", minval = 1, maxval = 10000, tooltip = "Number of bars to pause new entries after the smart loss-streak threshold is hit. On a 5-minute chart, 288 bars is one day.")
+bool showStrategySignalsOnChartInput = input.bool(true, "Show strategy signals on chart", tooltip = "Draws strategy entry markers on the price chart.")
+bool showStrategyTpSlZonesOnChartInput = input.bool(true, "Show strategy TP/SL zones on chart", tooltip = "Draws active entry, stop, target, risk zone, and reward zone on the price chart.")
+bool showDebugTableInput = input.bool(false, "Show debug table", tooltip = "Shows compact score, filter, and strategy-gate diagnostics for the latest bar.")
+bool showSettingsExport = input.bool(false, "Show settings export", tooltip = "Shows the active internal settings as text so profile overrides can be copied and checked.")
+bool sendSettingsExportAlert = input.bool(false, "Send settings export alert", tooltip = "Sends the active settings through alert() once per bar. Create an alert using Any alert() function call to capture it.")
+
+bool useNq5mProfile = assetProfile == "NQ 5M"
+
+int ticksPerRow = useNq5mProfile ? 4 : ticksPerRowInput
+string resetMode = useNq5mProfile ? "Day" : resetModeInput
+string cvdSession = useNq5mProfile ? "1800-1700:1234567" : cvdSessionInput
+int displayBars = useNq5mProfile ? 160 : displayBarsInput
+string textSizeInput = useNq5mProfile ? "Normal" : textSizeInputSetting
+int highVolumeLength = useNq5mProfile ? 20 : highVolumeLengthInput
+float highVolumeMultiplier = useNq5mProfile ? 1.5 : highVolumeMultiplierInput
+bool highlightHighVolume = useNq5mProfile ? true : highlightHighVolumeInput
+bool showAbsorption = useNq5mProfile ? true : showAbsorptionInput
+bool showAbsorptionOnChart = useNq5mProfile ? true : showAbsorptionOnChartInput
+float absorptionDeltaMultiplier = useNq5mProfile ? 1.2 : absorptionDeltaMultiplierInput
+float absorptionMinDeltaShare = useNq5mProfile ? 0.12 : absorptionMinDeltaShareInput
+float absorptionCloseRejection = useNq5mProfile ? 0.45 : absorptionCloseRejectionInput
+float absorptionMaxBodyShare = useNq5mProfile ? 0.75 : absorptionMaxBodyShareInput
+int absorptionMinScore = useNq5mProfile ? 95 : absorptionMinScoreInput
+bool absorptionRequireConfirmation = useNq5mProfile ? false : absorptionRequireConfirmationInput
+int absorptionConfirmationBars = useNq5mProfile ? 2 : absorptionConfirmationBarsInput
+bool showExhaustion = useNq5mProfile ? true : showExhaustionInput
+bool showExhaustionOnChart = useNq5mProfile ? true : showExhaustionOnChartInput
+int exhaustionLookback = useNq5mProfile ? 12 : exhaustionLookbackInput
+float exhaustionDeltaWeakness = useNq5mProfile ? 0.7 : exhaustionDeltaWeaknessInput
+float exhaustionCloseRejection = useNq5mProfile ? 0.35 : exhaustionCloseRejectionInput
+float exhaustionMaxBodyShare = useNq5mProfile ? 0.75 : exhaustionMaxBodyShareInput
+int exhaustionMinScore = useNq5mProfile ? 95 : exhaustionMinScoreInput
+bool exhaustionRequireCvdDivergence = useNq5mProfile ? true : exhaustionRequireCvdDivergenceInput
+bool exhaustionRequireConfirmation = useNq5mProfile ? true : exhaustionRequireConfirmationInput
+int exhaustionConfirmationBars = useNq5mProfile ? 8 : exhaustionConfirmationBarsInput
+string exhaustionConfirmationMode = useNq5mProfile ? "Close past midpoint" : exhaustionConfirmationModeInput
+string exhaustionVpMode = useNq5mProfile ? "Off" : exhaustionVpModeInput
+bool exhaustionUseVpPoc = useNq5mProfile ? true : exhaustionUseVpPocInput
+bool exhaustionUseVpValueArea = useNq5mProfile ? false : exhaustionUseVpValueAreaInput
+int sessionVpRows = useNq5mProfile ? 48 : sessionVpRowsInput
+float sessionVpValueAreaPercent = useNq5mProfile ? 70.0 : sessionVpValueAreaPercentInput
+int sessionVpProximityTicks = useNq5mProfile ? 8 : sessionVpProximityTicksInput
+int sessionVpMaxBars = useNq5mProfile ? 2000 : sessionVpMaxBarsInput
+bool showPreviousSessionVpLevels = useNq5mProfile ? false : showPreviousSessionVpLevelsInput
+string signalVwapFilterMode = signalVwapFilterModeInput
+int signalVwapStdevLength = signalVwapStdevLengthInput
+float signalVwapStdevMultiplier = signalVwapStdevMultiplierInput
+string signalLevelFilterMode = signalLevelFilterModeInput
+int signalLevelProximityTicks = signalLevelProximityTicksInput
+bool showFailedAbsorption = showFailedAbsorptionInput
+int failedAbsorptionBars = failedAbsorptionBarsInput
+int failedAbsorptionBreakTicks = failedAbsorptionBreakTicksInput
+string strategyDirection = useNq5mProfile ? "Long and short" : strategyDirectionInput
+string strategySizingMode = strategySizingModeInput
+float strategyOrderQty = strategyOrderQtyInput
+int strategyLeverage = strategyLeverageInput
+bool strategyLongOnBuyAbsorption = useNq5mProfile ? true : strategyLongOnBuyAbsorptionInput
+bool strategyLongOnSellingExhaustion = useNq5mProfile ? true : strategyLongOnSellingExhaustionInput
+bool strategyShortOnSellAbsorption = useNq5mProfile ? true : strategyShortOnSellAbsorptionInput
+bool strategyShortOnBuyingExhaustion = useNq5mProfile ? true : strategyShortOnBuyingExhaustionInput
+bool strategyTradeExhaustion = useNq5mProfile ? false : strategyTradeExhaustionInput
+bool strategyTradeFailedAbsorption = strategyTradeFailedAbsorptionInput
+string strategyStopMode = useNq5mProfile ? "ATR" : strategyStopModeInput
+int strategyStopBufferTicks = useNq5mProfile ? 2 : strategyStopBufferTicksInput
+int strategyAtrLength = useNq5mProfile ? 14 : strategyAtrLengthInput
+float strategyStopAtrMultiplier = useNq5mProfile ? 8.0 : strategyStopAtrMultiplierInput
+int strategyStopLossTicks = useNq5mProfile ? 20 : strategyStopLossTicksInput
+float strategyStopLossPercent = useNq5mProfile ? 2.5 : strategyStopLossPercentInput
+string strategyTakeProfitMode = useNq5mProfile ? "R multiple" : strategyTakeProfitModeInput
+float strategyRewardRisk = useNq5mProfile ? 2.0 : strategyRewardRiskInput
+float strategyTakeProfitAtrMultiplier = useNq5mProfile ? 2.0 : strategyTakeProfitAtrMultiplierInput
+int strategyTakeProfitTicks = useNq5mProfile ? 40 : strategyTakeProfitTicksInput
+float strategyTakeProfitPercent = useNq5mProfile ? 0.5 : strategyTakeProfitPercentInput
+bool strategyExitOnOppositeSignal = useNq5mProfile ? true : strategyExitOnOppositeSignalInput
+bool strategyReverseOnOppositeSignal = useNq5mProfile ? true : strategyReverseOnOppositeSignalInput
+bool strategyOnlyEnterWhenFlat = strategyOnlyEnterWhenFlatInput
+int strategyMaxBarsInTrade = useNq5mProfile ? 0 : strategyMaxBarsInTradeInput
+bool strategyLifelineEnabled = strategyLifelineEnabledInput
+string strategyLifelineMode = strategyLifelineModeInput
+float strategyLifelineMaxDrawdown = strategyLifelineMaxDrawdownInput
+bool strategySmartLifelineEnabled = strategySmartLifelineEnabledInput
+float strategySmartBreakevenAfterR = strategySmartBreakevenAfterRInput
+int strategySmartBreakevenOffsetTicks = strategySmartBreakevenOffsetTicksInput
+int strategySmartLossStreakPause = strategySmartLossStreakPauseInput
+int strategySmartCooldownBars = strategySmartCooldownBarsInput
+bool showStrategySignalsOnChart = useNq5mProfile ? true : showStrategySignalsOnChartInput
+bool showStrategyTpSlZonesOnChart = showStrategyTpSlZonesOnChartInput
+bool showDebugTable = showDebugTableInput
+
+clampFloat(float value, float minValue, float maxValue) =>
+    math.min(math.max(value, minValue), maxValue)
+
+scoreAbove(float value, float baseValue, float target, float weight) =>
+    na(value) ? 0.0 : clampFloat((value - baseValue) / math.max(target - baseValue, 0.000001), 0.0, 1.0) * weight
+
+scoreBelow(float value, float ceiling, float weight) =>
+    na(value) ? 0.0 : clampFloat((ceiling - value) / math.max(ceiling, 0.000001), 0.0, 1.0) * weight
+
+absorptionSignalColor(color baseColor, float score) =>
+    score >= 90 ? baseColor : score >= 80 ? color.new(baseColor, 20) : color.new(baseColor, 45)
+
+buyLevelReaction(float level, float proximity) =>
+    not na(level) and high >= level - proximity and low <= level + proximity and close <= level + proximity
+
+sellLevelReaction(float level, float proximity) =>
+    not na(level) and low <= level + proximity and high >= level - proximity and close >= level - proximity
+
+levelTouched(float level, float proximity) =>
+    not na(level) and high >= level - proximity and low <= level + proximity
+
+footprint fp = request.footprint(ticksPerRow)
+bool hasFootprint = not na(fp)
+
+float totalVolume = hasFootprint ? footprint.total_volume(fp) : na
+float deltaVolume = hasFootprint ? footprint.delta(fp) : na
+float averageVolume = ta.sma(totalVolume, highVolumeLength)
+float averageAbsDelta = ta.sma(math.abs(deltaVolume), highVolumeLength)
+bool highTotalVolume = hasFootprint and not na(averageVolume) and totalVolume >= averageVolume * highVolumeMultiplier
+bool signalBarClosed = barstate.isconfirmed
+bool inCvdSession = not na(time(timeframe.period, cvdSession))
+float expectedBarMs = timeframe.in_seconds(timeframe.period) * 1000.0
+bool newSessionGap = not na(time[1]) and expectedBarMs > 0 and time - time[1] > expectedBarMs * 2.0
+bool wasInCvdSession = inCvdSession[1] == true
+bool newCvdSession = inCvdSession and (not wasInCvdSession or newSessionGap)
+
+var float currentSessionHighLevel = na
+var float currentSessionLowLevel = na
+var float previousSessionHighLevel = na
+var float previousSessionLowLevel = na
+float currentSessionHighBeforeBar = newCvdSession ? na : currentSessionHighLevel
+float currentSessionLowBeforeBar = newCvdSession ? na : currentSessionLowLevel
+
+if inCvdSession
+    if newCvdSession
+        previousSessionHighLevel := currentSessionHighLevel
+        previousSessionLowLevel := currentSessionLowLevel
+        currentSessionHighLevel := high
+        currentSessionLowLevel := low
+    else
+        currentSessionHighLevel := na(currentSessionHighLevel) ? high : math.max(currentSessionHighLevel, high)
+        currentSessionLowLevel := na(currentSessionLowLevel) ? low : math.min(currentSessionLowLevel, low)
+
+float signalVwap = ta.vwap(hlc3)
+float signalVwapDeviation = ta.stdev(close - signalVwap, signalVwapStdevLength)
+float signalVwapUpper = signalVwap + signalVwapDeviation * signalVwapStdevMultiplier
+float signalVwapLower = signalVwap - signalVwapDeviation * signalVwapStdevMultiplier
+bool signalUsesVwapFilter = signalVwapFilterMode != "Off"
+bool bullishVwapContext = not signalUsesVwapFilter or (not na(signalVwapLower) and low <= signalVwapLower)
+bool bearishVwapContext = not signalUsesVwapFilter or (not na(signalVwapUpper) and high >= signalVwapUpper)
+float signalLevelProximity = syminfo.mintick * signalLevelProximityTicks
+bool signalUsesLevelFilter = signalLevelFilterMode != "Off"
+bool usePreviousLevelContext = signalLevelFilterMode == "Previous session extremes" or signalLevelFilterMode == "Previous or current session extremes"
+bool useCurrentLevelContext = signalLevelFilterMode == "Current session extremes" or signalLevelFilterMode == "Previous or current session extremes"
+bool bullishLevelContext = not signalUsesLevelFilter or (usePreviousLevelContext and levelTouched(previousSessionLowLevel, signalLevelProximity)) or (useCurrentLevelContext and levelTouched(currentSessionLowBeforeBar, signalLevelProximity))
+bool bearishLevelContext = not signalUsesLevelFilter or (usePreviousLevelContext and levelTouched(previousSessionHighLevel, signalLevelProximity)) or (useCurrentLevelContext and levelTouched(currentSessionHighBeforeBar, signalLevelProximity))
+bool bullishContextPass = bullishVwapContext and bullishLevelContext
+bool bearishContextPass = bearishVwapContext and bearishLevelContext
+
+float barRange = high - low
+float closePosition = barRange > 0 ? (close - low) / barRange : 0.5
+float bodyShare = barRange > 0 ? math.abs(close - open) / barRange : 1.0
+float absDeltaVolume = math.abs(deltaVolume)
+float volumeRatio = not na(averageVolume) and averageVolume > 0 ? totalVolume / averageVolume : na
+float deltaRatio = not na(averageAbsDelta) and averageAbsDelta > 0 ? absDeltaVolume / averageAbsDelta : na
+float deltaShare = totalVolume > 0 ? absDeltaVolume / totalVolume : na
+float volumeScore = scoreAbove(volumeRatio, 1.0, highVolumeMultiplier, 25.0)
+float deltaIntensityScore = scoreAbove(deltaRatio, 0.0, absorptionDeltaMultiplier, 25.0)
+float deltaShareScore = scoreAbove(deltaShare, 0.0, absorptionMinDeltaShare, 20.0)
+float bodyScore = scoreBelow(bodyShare, absorptionMaxBodyShare, 10.0)
+float buyRejectionScore = scoreAbove(closePosition, 0.0, absorptionCloseRejection, 20.0)
+float sellRejectionScore = scoreAbove(1.0 - closePosition, 0.0, absorptionCloseRejection, 20.0)
+float buyAbsorptionScore = volumeScore + deltaIntensityScore + deltaShareScore + buyRejectionScore + bodyScore
+float sellAbsorptionScore = volumeScore + deltaIntensityScore + deltaShareScore + sellRejectionScore + bodyScore
+bool validAbsorption = hasFootprint and not na(averageVolume) and not na(averageAbsDelta)
+bool buyAbsorptionRaw = signalBarClosed and validAbsorption and bullishContextPass and deltaVolume < 0 and closePosition >= absorptionCloseRejection and bodyShare <= absorptionMaxBodyShare and buyAbsorptionScore >= absorptionMinScore
+bool sellAbsorptionRaw = signalBarClosed and validAbsorption and bearishContextPass and deltaVolume > 0 and closePosition <= 1 - absorptionCloseRejection and bodyShare <= absorptionMaxBodyShare and sellAbsorptionScore >= absorptionMinScore
+float absorptionConfirmationLowestLow = ta.lowest(low, absorptionConfirmationBars)
+float absorptionConfirmationHighestHigh = ta.highest(high, absorptionConfirmationBars)
+bool buyAbsorptionConfirmed = signalBarClosed and buyAbsorptionRaw[absorptionConfirmationBars] and absorptionConfirmationLowestLow >= low[absorptionConfirmationBars] and close >= close[absorptionConfirmationBars]
+bool sellAbsorptionConfirmed = signalBarClosed and sellAbsorptionRaw[absorptionConfirmationBars] and absorptionConfirmationHighestHigh <= high[absorptionConfirmationBars] and close <= close[absorptionConfirmationBars]
+bool buyAbsorption = absorptionRequireConfirmation ? buyAbsorptionConfirmed : buyAbsorptionRaw
+bool sellAbsorption = absorptionRequireConfirmation ? sellAbsorptionConfirmed : sellAbsorptionRaw
+color buyAbsorptionColor = absorptionSignalColor(color.aqua, absorptionRequireConfirmation ? buyAbsorptionScore[absorptionConfirmationBars] : buyAbsorptionScore)
+color sellAbsorptionColor = absorptionSignalColor(color.red, absorptionRequireConfirmation ? sellAbsorptionScore[absorptionConfirmationBars] : sellAbsorptionScore)
+bool buyAbsorptionSignal = showAbsorption and buyAbsorption
+bool sellAbsorptionSignal = showAbsorption and sellAbsorption
+int absorptionSignalOffset = absorptionRequireConfirmation ? -absorptionConfirmationBars : 0
+bool failedAbsorptionEnabled = showFailedAbsorption or strategyTradeFailedAbsorption
+float failedAbsorptionBreak = syminfo.mintick * failedAbsorptionBreakTicks
+float buyAbsorptionSignalLow = absorptionRequireConfirmation ? low[absorptionConfirmationBars] : low
+float sellAbsorptionSignalHigh = absorptionRequireConfirmation ? high[absorptionConfirmationBars] : high
+var int activeBuyAbsorptionBar = na
+var float activeBuyAbsorptionLow = na
+var bool activeBuyAbsorptionFailed = false
+var int activeSellAbsorptionBar = na
+var float activeSellAbsorptionHigh = na
+var bool activeSellAbsorptionFailed = false
+
+if buyAbsorption
+    activeBuyAbsorptionBar := absorptionRequireConfirmation ? bar_index - absorptionConfirmationBars : bar_index
+    activeBuyAbsorptionLow := buyAbsorptionSignalLow
+    activeBuyAbsorptionFailed := false
+
+if sellAbsorption
+    activeSellAbsorptionBar := absorptionRequireConfirmation ? bar_index - absorptionConfirmationBars : bar_index
+    activeSellAbsorptionHigh := sellAbsorptionSignalHigh
+    activeSellAbsorptionFailed := false
+
+if not na(activeBuyAbsorptionBar) and bar_index - activeBuyAbsorptionBar > failedAbsorptionBars
+    activeBuyAbsorptionBar := na
+    activeBuyAbsorptionLow := na
+    activeBuyAbsorptionFailed := false
+
+if not na(activeSellAbsorptionBar) and bar_index - activeSellAbsorptionBar > failedAbsorptionBars
+    activeSellAbsorptionBar := na
+    activeSellAbsorptionHigh := na
+    activeSellAbsorptionFailed := false
+
+bool failedBuyAbsorption = signalBarClosed and failedAbsorptionEnabled and not activeBuyAbsorptionFailed and not na(activeBuyAbsorptionBar) and bar_index > activeBuyAbsorptionBar and bar_index - activeBuyAbsorptionBar <= failedAbsorptionBars and close < activeBuyAbsorptionLow - failedAbsorptionBreak
+bool failedSellAbsorption = signalBarClosed and failedAbsorptionEnabled and not activeSellAbsorptionFailed and not na(activeSellAbsorptionBar) and bar_index > activeSellAbsorptionBar and bar_index - activeSellAbsorptionBar <= failedAbsorptionBars and close > activeSellAbsorptionHigh + failedAbsorptionBreak
+
+if failedBuyAbsorption
+    activeBuyAbsorptionFailed := true
+
+if failedSellAbsorption
+    activeSellAbsorptionFailed := true
+
+bool useExhaustionSessionVp = exhaustionVpMode != "Off"
+bool buildSessionVp = useExhaustionSessionVp or showPreviousSessionVpLevels
+float sessionVpProximity = syminfo.mintick * sessionVpProximityTicks
+var array<float> sessionVpPrices = array.new_float(0)
+var array<float> sessionVpVolumes = array.new_float(0)
+var array<float> sessionVpBins = array.new_float(0)
+var int sessionVpWriteIndex = 0
+var float previousSessionPoc = na
+var float previousSessionVah = na
+var float previousSessionVal = na
+
+if buildSessionVp and newCvdSession and array.size(sessionVpPrices) > 0
+    int storedSessionBars = array.size(sessionVpPrices)
+    float profileLow = na
+    float profileHigh = na
+    for storedBar = 0 to storedSessionBars - 1
+        float profilePrice = array.get(sessionVpPrices, storedBar)
+        profileLow := na(profileLow) ? profilePrice : math.min(profileLow, profilePrice)
+        profileHigh := na(profileHigh) ? profilePrice : math.max(profileHigh, profilePrice)
+
+    if not na(profileLow) and not na(profileHigh)
+        array.clear(sessionVpBins)
+        for row = 0 to sessionVpRows - 1
+            array.push(sessionVpBins, 0.0)
+
+        float profileStep = math.max((profileHigh - profileLow) / sessionVpRows, syminfo.mintick)
+        float profileTotalVolume = 0.0
+        for storedBar = 0 to storedSessionBars - 1
+            float profilePrice = array.get(sessionVpPrices, storedBar)
+            float profileVolume = array.get(sessionVpVolumes, storedBar)
+            int rowIndex = int(math.floor((profilePrice - profileLow) / profileStep))
+            rowIndex := rowIndex < 0 ? 0 : rowIndex > sessionVpRows - 1 ? sessionVpRows - 1 : rowIndex
+            array.set(sessionVpBins, rowIndex, array.get(sessionVpBins, rowIndex) + profileVolume)
+            profileTotalVolume := profileTotalVolume + profileVolume
+
+        float maxRowVolume = na
+        int pocRow = 0
+        for row = 0 to sessionVpRows - 1
+            float rowVolume = array.get(sessionVpBins, row)
+            if na(maxRowVolume) or rowVolume > maxRowVolume
+                maxRowVolume := rowVolume
+                pocRow := row
+
+        if profileTotalVolume > 0 and not na(maxRowVolume)
+            int vaLowRow = pocRow
+            int vaHighRow = pocRow
+            float valueAreaVolume = maxRowVolume
+            float targetValueAreaVolume = profileTotalVolume * sessionVpValueAreaPercent / 100.0
+            while valueAreaVolume < targetValueAreaVolume and (vaLowRow > 0 or vaHighRow < sessionVpRows - 1)
+                float lowerRowVolume = vaLowRow > 0 ? array.get(sessionVpBins, vaLowRow - 1) : -1.0
+                float upperRowVolume = vaHighRow < sessionVpRows - 1 ? array.get(sessionVpBins, vaHighRow + 1) : -1.0
+                if upperRowVolume >= lowerRowVolume
+                    vaHighRow := vaHighRow + 1
+                    valueAreaVolume := valueAreaVolume + math.max(upperRowVolume, 0.0)
+                else
+                    vaLowRow := vaLowRow - 1
+                    valueAreaVolume := valueAreaVolume + math.max(lowerRowVolume, 0.0)
+
+            previousSessionPoc := profileLow + (pocRow + 0.5) * profileStep
+            previousSessionVal := profileLow + vaLowRow * profileStep
+            previousSessionVah := profileLow + (vaHighRow + 1) * profileStep
+
+if buildSessionVp and newCvdSession
+    array.clear(sessionVpPrices)
+    array.clear(sessionVpVolumes)
+    sessionVpWriteIndex := 0
+
+if buildSessionVp and inCvdSession
+    float sessionProfilePrice = hlc3
+    float sessionProfileVolume = nz(totalVolume, volume)
+    if not na(sessionProfilePrice) and not na(sessionProfileVolume)
+        if array.size(sessionVpPrices) < sessionVpMaxBars
+            array.push(sessionVpPrices, sessionProfilePrice)
+            array.push(sessionVpVolumes, sessionProfileVolume)
+        else
+            array.set(sessionVpPrices, sessionVpWriteIndex, sessionProfilePrice)
+            array.set(sessionVpVolumes, sessionVpWriteIndex, sessionProfileVolume)
+        sessionVpWriteIndex := (sessionVpWriteIndex + 1) % sessionVpMaxBars
+
+bool resetCvd =
+     resetMode == "Never" ? false :
+     resetMode == "Session" ? newCvdSession :
+     resetMode == "Day" ? timeframe.change("D") :
+     resetMode == "Week" ? timeframe.change("W") :
+     false
+
+var float cvd = na
+cvd := hasFootprint ? (resetCvd or na(cvd[1]) ? deltaVolume : cvd[1] + deltaVolume) : cvd[1]
+
+float positiveDelta = deltaVolume > 0 ? deltaVolume : 0.0
+float negativeDeltaAbs = deltaVolume < 0 ? math.abs(deltaVolume) : 0.0
+float priorHigh = ta.highest(high[1], exhaustionLookback)
+float priorLow = ta.lowest(low[1], exhaustionLookback)
+float priorMaxPositiveDelta = ta.highest(positiveDelta[1], exhaustionLookback)
+float priorMaxNegativeDelta = ta.highest(negativeDeltaAbs[1], exhaustionLookback)
+float priorCvdHigh = ta.highest(cvd[1], exhaustionLookback)
+float priorCvdLow = ta.lowest(cvd[1], exhaustionLookback)
+bool newLocalHigh = not na(priorHigh) and high > priorHigh
+bool newLocalLow = not na(priorLow) and low < priorLow
+float buyDeltaWeaknessRatio = priorMaxPositiveDelta > 0 ? (deltaVolume > 0 ? deltaVolume / priorMaxPositiveDelta : 0.0) : na
+float sellDeltaWeaknessRatio = priorMaxNegativeDelta > 0 ? (deltaVolume < 0 ? math.abs(deltaVolume) / priorMaxNegativeDelta : 0.0) : na
+bool buyExhaustionCvdDivergence = newLocalHigh and not na(priorCvdHigh) and cvd <= priorCvdHigh
+bool sellExhaustionCvdDivergence = newLocalLow and not na(priorCvdLow) and cvd >= priorCvdLow
+float highRejection = 1.0 - closePosition
+float lowRejection = closePosition
+bool buyExhaustionVpReaction = (exhaustionUseVpPoc and buyLevelReaction(previousSessionPoc, sessionVpProximity)) or (exhaustionUseVpValueArea and buyLevelReaction(previousSessionVah, sessionVpProximity))
+bool sellExhaustionVpReaction = (exhaustionUseVpPoc and sellLevelReaction(previousSessionPoc, sessionVpProximity)) or (exhaustionUseVpValueArea and sellLevelReaction(previousSessionVal, sessionVpProximity))
+bool requireExhaustionVpReaction = exhaustionVpMode == "Require reaction" and (exhaustionUseVpPoc or exhaustionUseVpValueArea)
+float exhaustionBodyScore = scoreBelow(bodyShare, exhaustionMaxBodyShare, 10.0)
+float buyExhaustionScore =
+     (newLocalHigh ? 20.0 : 0.0) +
+     scoreBelow(buyDeltaWeaknessRatio, exhaustionDeltaWeakness, 30.0) +
+     (buyExhaustionCvdDivergence ? 25.0 : 0.0) +
+     scoreAbove(highRejection, 0.0, exhaustionCloseRejection, 15.0) +
+     exhaustionBodyScore
+float sellExhaustionScore =
+     (newLocalLow ? 20.0 : 0.0) +
+     scoreBelow(sellDeltaWeaknessRatio, exhaustionDeltaWeakness, 30.0) +
+     (sellExhaustionCvdDivergence ? 25.0 : 0.0) +
+     scoreAbove(lowRejection, 0.0, exhaustionCloseRejection, 15.0) +
+     exhaustionBodyScore
+bool validExhaustion = hasFootprint and not na(cvd) and not na(priorHigh) and not na(priorLow)
+bool buyExhaustionRaw = signalBarClosed and validExhaustion and bearishContextPass and newLocalHigh and highRejection >= exhaustionCloseRejection and bodyShare <= exhaustionMaxBodyShare and (not exhaustionRequireCvdDivergence or buyExhaustionCvdDivergence) and (not requireExhaustionVpReaction or buyExhaustionVpReaction) and buyExhaustionScore >= exhaustionMinScore
+bool sellExhaustionRaw = signalBarClosed and validExhaustion and bullishContextPass and newLocalLow and lowRejection >= exhaustionCloseRejection and bodyShare <= exhaustionMaxBodyShare and (not exhaustionRequireCvdDivergence or sellExhaustionCvdDivergence) and (not requireExhaustionVpReaction or sellExhaustionVpReaction) and sellExhaustionScore >= exhaustionMinScore
+float exhaustionConfirmationHighestHigh = ta.highest(high, exhaustionConfirmationBars)
+float exhaustionConfirmationLowestLow = ta.lowest(low, exhaustionConfirmationBars)
+float exhaustionSignalHigh = high[exhaustionConfirmationBars]
+float exhaustionSignalLow = low[exhaustionConfirmationBars]
+float exhaustionSignalClose = close[exhaustionConfirmationBars]
+float exhaustionSignalMidpoint = (exhaustionSignalHigh + exhaustionSignalLow) * 0.5
+bool buyExhaustionCloseConfirmed =
+     exhaustionConfirmationMode == "Hold extreme" ? close <= exhaustionSignalClose :
+     exhaustionConfirmationMode == "Close past midpoint" ? close <= exhaustionSignalMidpoint :
+     close < exhaustionSignalLow
+bool sellExhaustionCloseConfirmed =
+     exhaustionConfirmationMode == "Hold extreme" ? close >= exhaustionSignalClose :
+     exhaustionConfirmationMode == "Close past midpoint" ? close >= exhaustionSignalMidpoint :
+     close > exhaustionSignalHigh
+bool buyExhaustionConfirmed = signalBarClosed and buyExhaustionRaw[exhaustionConfirmationBars] and exhaustionConfirmationHighestHigh <= exhaustionSignalHigh and buyExhaustionCloseConfirmed
+bool sellExhaustionConfirmed = signalBarClosed and sellExhaustionRaw[exhaustionConfirmationBars] and exhaustionConfirmationLowestLow >= exhaustionSignalLow and sellExhaustionCloseConfirmed
+bool buyExhaustion = exhaustionRequireConfirmation ? buyExhaustionConfirmed : buyExhaustionRaw
+bool sellExhaustion = exhaustionRequireConfirmation ? sellExhaustionConfirmed : sellExhaustionRaw
+color buyExhaustionColor = absorptionSignalColor(color.yellow, exhaustionRequireConfirmation ? buyExhaustionScore[exhaustionConfirmationBars] : buyExhaustionScore)
+color sellExhaustionColor = absorptionSignalColor(color.lime, exhaustionRequireConfirmation ? sellExhaustionScore[exhaustionConfirmationBars] : sellExhaustionScore)
+bool buyExhaustionSignal = showExhaustion and buyExhaustion
+bool sellExhaustionSignal = showExhaustion and sellExhaustion
+int exhaustionSignalOffset = exhaustionRequireConfirmation ? -exhaustionConfirmationBars : 0
+
+float strategyAtr = ta.atr(strategyAtrLength)
+float strategyStopBuffer = syminfo.mintick * strategyStopBufferTicks
+float strategyContractNotional = close * syminfo.pointvalue
+float strategyEquityInSymbolCurrency = strategy.convert_to_symbol(strategy.equity)
+float strategyEquityLeverageQty = not na(strategyEquityInSymbolCurrency) and strategyContractNotional > 0 ? strategyEquityInSymbolCurrency * strategyLeverage / strategyContractNotional : na
+float strategyFixedTradeQty = strategyOrderQty * strategyLeverage
+float strategyTradeQty = strategySizingMode == "Equity leverage" ? strategyEquityLeverageQty : strategyFixedTradeQty
+bool strategyLongEnabled = strategyDirection != "Short only"
+bool strategyShortEnabled = strategyDirection != "Long only"
+bool strategyBullishSignal = (strategyLongOnBuyAbsorption and buyAbsorption) or (strategyTradeExhaustion and strategyLongOnSellingExhaustion and sellExhaustion) or (strategyTradeFailedAbsorption and failedSellAbsorption)
+bool strategyBearishSignal = (strategyShortOnSellAbsorption and sellAbsorption) or (strategyTradeExhaustion and strategyShortOnBuyingExhaustion and buyExhaustion) or (strategyTradeFailedAbsorption and failedBuyAbsorption)
+bool strategyConflictingSignal = strategyBullishSignal and strategyBearishSignal
+bool strategyValidTradeQty = not na(strategyTradeQty) and strategyTradeQty > 0
+var float strategyLifelinePeakEquity = na
+var bool strategyLifelineTripped = false
+var int strategyLastClosedTradeCount = 0
+var int strategySmartClosedLossStreak = 0
+var int strategySmartCooldownUntilBar = na
+var int strategyLastEntryBar = na
+
+strategyLifelinePeakEquity := na(strategyLifelinePeakEquity) ? strategy.equity : math.max(strategyLifelinePeakEquity, strategy.equity)
+float strategyLifelineDrawdownCash = not na(strategyLifelinePeakEquity) and not na(strategy.equity) ? math.max(strategyLifelinePeakEquity - strategy.equity, 0.0) : na
+float strategyLifelineDrawdownPercent = not na(strategyLifelineDrawdownCash) and strategyLifelinePeakEquity > 0 ? strategyLifelineDrawdownCash / strategyLifelinePeakEquity * 100.0 : na
+
+if not strategyLifelineEnabled
+    strategyLifelineTripped := false
+
+bool strategyLifelinePercentHit = strategyLifelineMode == "Percent of peak equity" and not na(strategyLifelineDrawdownPercent) and strategyLifelineDrawdownPercent >= strategyLifelineMaxDrawdown
+bool strategyLifelineCashHit = strategyLifelineMode == "Cash amount" and not na(strategyLifelineDrawdownCash) and strategyLifelineDrawdownCash >= strategyLifelineMaxDrawdown
+bool strategyLifelineHit = strategyLifelineEnabled and not strategyLifelineTripped and (strategyLifelinePercentHit or strategyLifelineCashHit)
+
+if strategyLifelineHit
+    strategyLifelineTripped := true
+    strategy.close_all(comment = "Lifeline max drawdown")
+
+if not strategySmartLifelineEnabled or strategySmartLossStreakPause == 0
+    strategyLastClosedTradeCount := strategy.closedtrades
+    strategySmartClosedLossStreak := 0
+    strategySmartCooldownUntilBar := na
+else
+    if strategy.closedtrades > strategyLastClosedTradeCount
+        int strategyLastClosedIndex = strategy.closedtrades - 1
+        float strategyLastClosedProfit = strategy.closedtrades.profit(strategyLastClosedIndex)
+        strategySmartClosedLossStreak := strategyLastClosedProfit < 0 ? strategySmartClosedLossStreak + 1 : 0
+        strategyLastClosedTradeCount := strategy.closedtrades
+        if strategySmartClosedLossStreak >= strategySmartLossStreakPause
+            strategySmartCooldownUntilBar := bar_index + strategySmartCooldownBars
+            strategySmartClosedLossStreak := 0
+    if not na(strategySmartCooldownUntilBar) and bar_index >= strategySmartCooldownUntilBar
+        strategySmartCooldownUntilBar := na
+
+bool strategySmartCooldownActive = strategySmartLifelineEnabled and not na(strategySmartCooldownUntilBar) and bar_index < strategySmartCooldownUntilBar
+bool strategyRiskAllowsEntry = not strategyLifelineTripped and not strategySmartCooldownActive
+bool strategyEntryBarAvailable = na(strategyLastEntryBar) or bar_index > strategyLastEntryBar
+bool strategyLongSetup = strategyEntryBarAvailable and strategyRiskAllowsEntry and strategyLongEnabled and strategyValidTradeQty and strategyBullishSignal and not strategyConflictingSignal
+bool strategyShortSetup = strategyEntryBarAvailable and strategyRiskAllowsEntry and strategyShortEnabled and strategyValidTradeQty and strategyBearishSignal and not strategyConflictingSignal
+bool strategyCanEnterLong = strategy.position_size == 0 or (strategy.position_size < 0 and strategyReverseOnOppositeSignal and not strategyOnlyEnterWhenFlat)
+bool strategyCanEnterShort = strategy.position_size == 0 or (strategy.position_size > 0 and strategyReverseOnOppositeSignal and not strategyOnlyEnterWhenFlat)
+bool strategyLongEntry = strategyLongSetup and strategyCanEnterLong
+bool strategyShortEntry = strategyShortSetup and strategyCanEnterShort
+bool strategyUseStop = strategyStopMode != "Off"
+bool strategyUseTarget = strategyTakeProfitMode != "Off"
+float strategyLongTargetDistance =
+     strategyTakeProfitMode == "ATR" ? strategyAtr * strategyTakeProfitAtrMultiplier :
+     strategyTakeProfitMode == "Ticks" ? syminfo.mintick * strategyTakeProfitTicks :
+     strategyTakeProfitMode == "Percent" ? close * strategyTakeProfitPercent / 100.0 :
+     na
+float strategyShortTargetDistance = strategyLongTargetDistance
+bool strategyStopFromTargetValid = strategyStopMode == "R multiple" and strategyUseTarget and strategyTakeProfitMode != "R multiple" and strategyRewardRisk > 0
+float strategyLongStopDistanceFromTarget = strategyStopFromTargetValid and not na(strategyLongTargetDistance) ? math.max(strategyLongTargetDistance / strategyRewardRisk, syminfo.mintick) : na
+float strategyShortStopDistanceFromTarget = strategyStopFromTargetValid and not na(strategyShortTargetDistance) ? math.max(strategyShortTargetDistance / strategyRewardRisk, syminfo.mintick) : na
+float strategyLongStopCandidate =
+     strategyStopMode == "Signal candle" ? low - strategyStopBuffer :
+     strategyStopMode == "ATR" ? close - strategyAtr * strategyStopAtrMultiplier :
+     strategyStopMode == "Ticks" ? close - syminfo.mintick * strategyStopLossTicks :
+     strategyStopMode == "Percent" ? close * (1.0 - strategyStopLossPercent / 100.0) :
+     strategyStopMode == "R multiple" and not na(strategyLongStopDistanceFromTarget) ? close - strategyLongStopDistanceFromTarget :
+     na
+float strategyShortStopCandidate =
+     strategyStopMode == "Signal candle" ? high + strategyStopBuffer :
+     strategyStopMode == "ATR" ? close + strategyAtr * strategyStopAtrMultiplier :
+     strategyStopMode == "Ticks" ? close + syminfo.mintick * strategyStopLossTicks :
+     strategyStopMode == "Percent" ? close * (1.0 + strategyStopLossPercent / 100.0) :
+     strategyStopMode == "R multiple" and not na(strategyShortStopDistanceFromTarget) ? close + strategyShortStopDistanceFromTarget :
+     na
+float strategyLongRisk = strategyUseStop and not na(strategyLongStopCandidate) ? math.max(close - strategyLongStopCandidate, syminfo.mintick) : na
+float strategyShortRisk = strategyUseStop and not na(strategyShortStopCandidate) ? math.max(strategyShortStopCandidate - close, syminfo.mintick) : na
+float strategyLongTargetCandidate =
+     strategyTakeProfitMode == "R multiple" and not na(strategyLongRisk) ? close + strategyLongRisk * strategyRewardRisk :
+     strategyTakeProfitMode == "ATR" and not na(strategyLongTargetDistance) ? close + strategyLongTargetDistance :
+     strategyTakeProfitMode == "Ticks" and not na(strategyLongTargetDistance) ? close + strategyLongTargetDistance :
+     strategyTakeProfitMode == "Percent" and not na(strategyLongTargetDistance) ? close + strategyLongTargetDistance :
+     na
+float strategyShortTargetCandidate =
+     strategyTakeProfitMode == "R multiple" and not na(strategyShortRisk) ? close - strategyShortRisk * strategyRewardRisk :
+     strategyTakeProfitMode == "ATR" and not na(strategyShortTargetDistance) ? close - strategyShortTargetDistance :
+     strategyTakeProfitMode == "Ticks" and not na(strategyShortTargetDistance) ? close - strategyShortTargetDistance :
+     strategyTakeProfitMode == "Percent" and not na(strategyShortTargetDistance) ? close - strategyShortTargetDistance :
+     na
+var float activeLongStop = na
+var float activeLongTarget = na
+var float activeShortStop = na
+var float activeShortTarget = na
+var int strategyEntryBarIndex = na
+var float strategyTradeInitialRisk = na
+var float strategyTradeBestFavorableDistance = 0.0
+
+if strategyExitOnOppositeSignal and strategy.position_size > 0 and strategyBearishSignal and not strategyShortEntry
+    strategy.close("Long", comment = "Opposite signal")
+
+if strategyExitOnOppositeSignal and strategy.position_size < 0 and strategyBullishSignal and not strategyLongEntry
+    strategy.close("Short", comment = "Opposite signal")
+
+bool strategyTimedExit = strategyMaxBarsInTrade > 0 and strategy.position_size != 0 and not na(strategyEntryBarIndex) and bar_index - strategyEntryBarIndex >= strategyMaxBarsInTrade
+
+if strategyTimedExit and strategy.position_size > 0
+    strategy.close("Long", comment = "Max bars")
+
+if strategyTimedExit and strategy.position_size < 0
+    strategy.close("Short", comment = "Max bars")
+
+if strategyLongEntry
+    activeLongStop := strategyUseStop ? strategyLongStopCandidate : na
+    activeLongTarget := strategyUseTarget ? strategyLongTargetCandidate : na
+    activeShortStop := na
+    activeShortTarget := na
+    strategyEntryBarIndex := bar_index
+    strategyLastEntryBar := bar_index
+    strategyTradeInitialRisk := strategyUseStop ? strategyLongRisk : na
+    strategyTradeBestFavorableDistance := 0.0
+    strategy.entry("Long", strategy.long, qty = strategyTradeQty, comment = "Bullish order-flow signal")
+
+if strategyShortEntry
+    activeShortStop := strategyUseStop ? strategyShortStopCandidate : na
+    activeShortTarget := strategyUseTarget ? strategyShortTargetCandidate : na
+    activeLongStop := na
+    activeLongTarget := na
+    strategyEntryBarIndex := bar_index
+    strategyLastEntryBar := bar_index
+    strategyTradeInitialRisk := strategyUseStop ? strategyShortRisk : na
+    strategyTradeBestFavorableDistance := 0.0
+    strategy.entry("Short", strategy.short, qty = strategyTradeQty, comment = "Bearish order-flow signal")
+
+if strategy.position_size == 0 and not strategyLongEntry and not strategyShortEntry
+    activeLongStop := na
+    activeLongTarget := na
+    activeShortStop := na
+    activeShortTarget := na
+    strategyEntryBarIndex := na
+    strategyTradeInitialRisk := na
+    strategyTradeBestFavorableDistance := 0.0
+
+bool strategyLongPositionOpened = strategy.position_size > 0 and strategy.position_size[1] <= 0
+bool strategyShortPositionOpened = strategy.position_size < 0 and strategy.position_size[1] >= 0
+float strategyFillPrice = strategy.position_avg_price
+float strategyFilledLongTargetDistance =
+     strategyTakeProfitMode == "ATR" ? strategyAtr * strategyTakeProfitAtrMultiplier :
+     strategyTakeProfitMode == "Ticks" ? syminfo.mintick * strategyTakeProfitTicks :
+     strategyTakeProfitMode == "Percent" ? strategyFillPrice * strategyTakeProfitPercent / 100.0 :
+     na
+float strategyFilledShortTargetDistance = strategyFilledLongTargetDistance
+float strategyFilledLongStopDistanceFromTarget = strategyStopFromTargetValid and not na(strategyFilledLongTargetDistance) ? math.max(strategyFilledLongTargetDistance / strategyRewardRisk, syminfo.mintick) : na
+float strategyFilledShortStopDistanceFromTarget = strategyStopFromTargetValid and not na(strategyFilledShortTargetDistance) ? math.max(strategyFilledShortTargetDistance / strategyRewardRisk, syminfo.mintick) : na
+
+if strategyLongPositionOpened
+    float strategyFilledLongStop =
+         strategyStopMode == "Signal candle" ? activeLongStop :
+         strategyStopMode == "ATR" ? strategyFillPrice - strategyAtr * strategyStopAtrMultiplier :
+         strategyStopMode == "Ticks" ? strategyFillPrice - syminfo.mintick * strategyStopLossTicks :
+         strategyStopMode == "Percent" ? strategyFillPrice * (1.0 - strategyStopLossPercent / 100.0) :
+         strategyStopMode == "R multiple" and not na(strategyFilledLongStopDistanceFromTarget) ? strategyFillPrice - strategyFilledLongStopDistanceFromTarget :
+         na
+    activeLongStop := strategyUseStop ? strategyFilledLongStop : na
+    float strategyFilledLongRisk = strategyUseStop and not na(activeLongStop) ? math.max(strategyFillPrice - activeLongStop, syminfo.mintick) : na
+    activeLongTarget :=
+         strategyTakeProfitMode == "R multiple" and not na(strategyFilledLongRisk) ? strategyFillPrice + strategyFilledLongRisk * strategyRewardRisk :
+         strategyTakeProfitMode == "ATR" and not na(strategyFilledLongTargetDistance) ? strategyFillPrice + strategyFilledLongTargetDistance :
+         strategyTakeProfitMode == "Ticks" and not na(strategyFilledLongTargetDistance) ? strategyFillPrice + strategyFilledLongTargetDistance :
+         strategyTakeProfitMode == "Percent" and not na(strategyFilledLongTargetDistance) ? strategyFillPrice + strategyFilledLongTargetDistance :
+         na
+    strategyEntryBarIndex := bar_index
+    strategyTradeInitialRisk := strategyFilledLongRisk
+    strategyTradeBestFavorableDistance := 0.0
+
+if strategyShortPositionOpened
+    float strategyFilledShortStop =
+         strategyStopMode == "Signal candle" ? activeShortStop :
+         strategyStopMode == "ATR" ? strategyFillPrice + strategyAtr * strategyStopAtrMultiplier :
+         strategyStopMode == "Ticks" ? strategyFillPrice + syminfo.mintick * strategyStopLossTicks :
+         strategyStopMode == "Percent" ? strategyFillPrice * (1.0 + strategyStopLossPercent / 100.0) :
+         strategyStopMode == "R multiple" and not na(strategyFilledShortStopDistanceFromTarget) ? strategyFillPrice + strategyFilledShortStopDistanceFromTarget :
+         na
+    activeShortStop := strategyUseStop ? strategyFilledShortStop : na
+    float strategyFilledShortRisk = strategyUseStop and not na(activeShortStop) ? math.max(activeShortStop - strategyFillPrice, syminfo.mintick) : na
+    activeShortTarget :=
+         strategyTakeProfitMode == "R multiple" and not na(strategyFilledShortRisk) ? strategyFillPrice - strategyFilledShortRisk * strategyRewardRisk :
+         strategyTakeProfitMode == "ATR" and not na(strategyFilledShortTargetDistance) ? strategyFillPrice - strategyFilledShortTargetDistance :
+         strategyTakeProfitMode == "Ticks" and not na(strategyFilledShortTargetDistance) ? strategyFillPrice - strategyFilledShortTargetDistance :
+         strategyTakeProfitMode == "Percent" and not na(strategyFilledShortTargetDistance) ? strategyFillPrice - strategyFilledShortTargetDistance :
+         na
+    strategyEntryBarIndex := bar_index
+    strategyTradeInitialRisk := strategyFilledShortRisk
+    strategyTradeBestFavorableDistance := 0.0
+
+if strategySmartLifelineEnabled and not na(strategyTradeInitialRisk) and strategyTradeInitialRisk > 0
+    if strategy.position_size > 0
+        strategyTradeBestFavorableDistance := math.max(strategyTradeBestFavorableDistance, high - strategy.position_avg_price)
+        if strategyTradeBestFavorableDistance >= strategyTradeInitialRisk * strategySmartBreakevenAfterR
+            float strategySmartLongStop = strategy.position_avg_price + syminfo.mintick * strategySmartBreakevenOffsetTicks
+            activeLongStop := na(activeLongStop) ? strategySmartLongStop : math.max(activeLongStop, strategySmartLongStop)
+    if strategy.position_size < 0
+        strategyTradeBestFavorableDistance := math.max(strategyTradeBestFavorableDistance, strategy.position_avg_price - low)
+        if strategyTradeBestFavorableDistance >= strategyTradeInitialRisk * strategySmartBreakevenAfterR
+            float strategySmartShortStop = strategy.position_avg_price - syminfo.mintick * strategySmartBreakevenOffsetTicks
+            activeShortStop := na(activeShortStop) ? strategySmartShortStop : math.min(activeShortStop, strategySmartShortStop)
+
+bool activeLongStopOrder = not na(activeLongStop)
+bool activeShortStopOrder = not na(activeShortStop)
+bool activeLongExitOrder = activeLongStopOrder or (strategyUseTarget and not na(activeLongTarget))
+bool activeShortExitOrder = activeShortStopOrder or (strategyUseTarget and not na(activeShortTarget))
+
+if (strategy.position_size > 0 or strategyLongEntry) and activeLongExitOrder
+    strategy.exit("Long exit", "Long", stop = activeLongStopOrder ? activeLongStop : na, limit = strategyUseTarget ? activeLongTarget : na)
+
+if (strategy.position_size < 0 or strategyShortEntry) and activeShortExitOrder
+    strategy.exit("Short exit", "Short", stop = activeShortStopOrder ? activeShortStop : na, limit = strategyUseTarget ? activeShortTarget : na)
+
+bool strategyVisualLong = strategyLongEntry or (strategy.position_size > 0 and not strategyShortEntry)
+bool strategyVisualShort = strategyShortEntry or (strategy.position_size < 0 and not strategyLongEntry)
+bool strategyVisualActive = showStrategyTpSlZonesOnChart and (strategyVisualLong or strategyVisualShort)
+float strategyVisualEntry = strategyVisualActive ? (strategyLongEntry or strategyShortEntry ? close : strategy.position_avg_price) : na
+float strategyVisualStop = strategyVisualActive ? (strategyVisualLong ? activeLongStop : activeShortStop) : na
+float strategyVisualTarget = strategyVisualActive ? (strategyVisualLong ? activeLongTarget : activeShortTarget) : na
+bool strategyVisualUseStop = strategyVisualActive and not na(strategyVisualStop)
+bool strategyVisualUseTarget = strategyVisualActive and strategyUseTarget and not na(strategyVisualTarget)
+int strategyVisualLeftBar = na(strategyEntryBarIndex) ? bar_index : strategyEntryBarIndex
+int strategyVisualRightBar = bar_index + 1
+
+var line strategyEntryLine = na
+var line strategyStopLine = na
+var line strategyTargetLine = na
+var box strategyStopZoneBox = na
+var box strategyTargetZoneBox = na
+
+if strategyVisualActive
+    if na(strategyEntryLine)
+        strategyEntryLine := line.new(strategyVisualLeftBar, strategyVisualEntry, strategyVisualRightBar, strategyVisualEntry, xloc = xloc.bar_index, color = color.white, width = 1, force_overlay = true)
+    else
+        line.set_xy1(strategyEntryLine, strategyVisualLeftBar, strategyVisualEntry)
+        line.set_xy2(strategyEntryLine, strategyVisualRightBar, strategyVisualEntry)
+
+    if strategyVisualUseStop
+        float stopZoneTop = math.max(strategyVisualEntry, strategyVisualStop)
+        float stopZoneBottom = math.min(strategyVisualEntry, strategyVisualStop)
+        if na(strategyStopLine)
+            strategyStopLine := line.new(strategyVisualLeftBar, strategyVisualStop, strategyVisualRightBar, strategyVisualStop, xloc = xloc.bar_index, color = color.red, width = 2, force_overlay = true)
+        else
+            line.set_xy1(strategyStopLine, strategyVisualLeftBar, strategyVisualStop)
+            line.set_xy2(strategyStopLine, strategyVisualRightBar, strategyVisualStop)
+        if na(strategyStopZoneBox)
+            strategyStopZoneBox := box.new(left = strategyVisualLeftBar, top = stopZoneTop, right = strategyVisualRightBar, bottom = stopZoneBottom, xloc = xloc.bar_index, border_color = color.new(color.red, 80), bgcolor = color.new(color.red, 88), force_overlay = true)
+        else
+            box.set_left(strategyStopZoneBox, strategyVisualLeftBar)
+            box.set_right(strategyStopZoneBox, strategyVisualRightBar)
+            box.set_top(strategyStopZoneBox, stopZoneTop)
+            box.set_bottom(strategyStopZoneBox, stopZoneBottom)
+    else
+        if not na(strategyStopLine)
+            line.delete(strategyStopLine)
+            strategyStopLine := na
+        if not na(strategyStopZoneBox)
+            box.delete(strategyStopZoneBox)
+            strategyStopZoneBox := na
+
+    if strategyVisualUseTarget
+        float targetZoneTop = math.max(strategyVisualEntry, strategyVisualTarget)
+        float targetZoneBottom = math.min(strategyVisualEntry, strategyVisualTarget)
+        if na(strategyTargetLine)
+            strategyTargetLine := line.new(strategyVisualLeftBar, strategyVisualTarget, strategyVisualRightBar, strategyVisualTarget, xloc = xloc.bar_index, color = color.lime, width = 2, force_overlay = true)
+        else
+            line.set_xy1(strategyTargetLine, strategyVisualLeftBar, strategyVisualTarget)
+            line.set_xy2(strategyTargetLine, strategyVisualRightBar, strategyVisualTarget)
+        if na(strategyTargetZoneBox)
+            strategyTargetZoneBox := box.new(left = strategyVisualLeftBar, top = targetZoneTop, right = strategyVisualRightBar, bottom = targetZoneBottom, xloc = xloc.bar_index, border_color = color.new(color.lime, 80), bgcolor = color.new(color.lime, 88), force_overlay = true)
+        else
+            box.set_left(strategyTargetZoneBox, strategyVisualLeftBar)
+            box.set_right(strategyTargetZoneBox, strategyVisualRightBar)
+            box.set_top(strategyTargetZoneBox, targetZoneTop)
+            box.set_bottom(strategyTargetZoneBox, targetZoneBottom)
+    else
+        if not na(strategyTargetLine)
+            line.delete(strategyTargetLine)
+            strategyTargetLine := na
+        if not na(strategyTargetZoneBox)
+            box.delete(strategyTargetZoneBox)
+            strategyTargetZoneBox := na
+else
+    if not na(strategyEntryLine)
+        line.delete(strategyEntryLine)
+        strategyEntryLine := na
+    if not na(strategyStopLine)
+        line.delete(strategyStopLine)
+        strategyStopLine := na
+    if not na(strategyTargetLine)
+        line.delete(strategyTargetLine)
+        strategyTargetLine := na
+    if not na(strategyStopZoneBox)
+        box.delete(strategyStopZoneBox)
+        strategyStopZoneBox := na
+    if not na(strategyTargetZoneBox)
+        box.delete(strategyTargetZoneBox)
+        strategyTargetZoneBox := na
+
+boolText(bool value) =>
+    value ? "true" : "false"
+
+shortBoolText(bool value) =>
+    value ? "Y" : "N"
+
+scoreText(float value) =>
+    na(value) ? "na" : str.tostring(math.round(value))
+
+priceText(float value) =>
+    na(value) ? "na" : str.tostring(value, format.mintick)
+
+string profileSymbol = useNq5mProfile ? "CME_MINI:NQ1!" : syminfo.tickerid
+string profileTimeframe = useNq5mProfile ? "5 minutes" : timeframe.period
+string profileTradingRange = useNq5mProfile ? "2026-03-03 02:00 to 2026-06-11 14:15" : "Custom"
+string profileBacktestingRange = useNq5mProfile ? "2026-03-02 00:00 to 2026-06-11 14:15" : "Custom"
+string profileChartType = useNq5mProfile ? "Candles" : "Custom"
+string profileCurrency = useNq5mProfile ? "USD" : syminfo.currency
+float profilePointValue = useNq5mProfile ? 20.0 : syminfo.pointvalue
+float profileTickSize = useNq5mProfile ? 0.25 : syminfo.mintick
+
+string settingsCoreExport =
+     "{\n" +
+     "  \"script\": \"Order Flow Delta + CVD Strategy v1\",\n" +
+     "  \"assetProfile\": \"" + assetProfile + "\",\n" +
+     "  \"profileSymbol\": \"" + profileSymbol + "\",\n" +
+     "  \"profileTimeframe\": \"" + profileTimeframe + "\",\n" +
+     "  \"profileTradingRange\": \"" + profileTradingRange + "\",\n" +
+     "  \"profileBacktestingRange\": \"" + profileBacktestingRange + "\",\n" +
+     "  \"profilePointValue\": " + str.tostring(profilePointValue) + ",\n" +
+     "  \"profileChartType\": \"" + profileChartType + "\",\n" +
+     "  \"profileCurrency\": \"" + profileCurrency + "\",\n" +
+     "  \"profileTickSize\": " + str.tostring(profileTickSize) + ",\n" +
+     "  \"ticksPerRow\": " + str.tostring(ticksPerRow) + ",\n" +
+     "  \"resetMode\": \"" + resetMode + "\",\n" +
+     "  \"cvdSession\": \"" + cvdSession + "\",\n" +
+     "  \"displayBars\": " + str.tostring(displayBars) + ",\n" +
+     "  \"textSize\": \"" + textSizeInput + "\",\n" +
+     "  \"highVolumeLength\": " + str.tostring(highVolumeLength) + ",\n" +
+     "  \"highVolumeMultiplier\": " + str.tostring(highVolumeMultiplier) + ",\n" +
+     "  \"highlightHighVolume\": " + boolText(highlightHighVolume) + ",\n"
+string settingsAbsorptionExport =
+     "  \"showAbsorption\": " + boolText(showAbsorption) + ",\n" +
+     "  \"showAbsorptionOnChart\": " + boolText(showAbsorptionOnChart) + ",\n" +
+     "  \"absorptionDeltaMultiplier\": " + str.tostring(absorptionDeltaMultiplier) + ",\n" +
+     "  \"absorptionMinDeltaShare\": " + str.tostring(absorptionMinDeltaShare) + ",\n" +
+     "  \"absorptionCloseRejection\": " + str.tostring(absorptionCloseRejection) + ",\n" +
+     "  \"absorptionMaxBodyShare\": " + str.tostring(absorptionMaxBodyShare) + ",\n" +
+     "  \"absorptionMinScore\": " + str.tostring(absorptionMinScore) + ",\n" +
+     "  \"absorptionRequireConfirmation\": " + boolText(absorptionRequireConfirmation) + ",\n" +
+     "  \"absorptionConfirmationBars\": " + str.tostring(absorptionConfirmationBars) + ",\n"
+string settingsExhaustionExport =
+     "  \"showExhaustion\": " + boolText(showExhaustion) + ",\n" +
+     "  \"showExhaustionOnChart\": " + boolText(showExhaustionOnChart) + ",\n" +
+     "  \"exhaustionLookback\": " + str.tostring(exhaustionLookback) + ",\n" +
+     "  \"exhaustionDeltaWeakness\": " + str.tostring(exhaustionDeltaWeakness) + ",\n" +
+     "  \"exhaustionCloseRejection\": " + str.tostring(exhaustionCloseRejection) + ",\n" +
+     "  \"exhaustionMaxBodyShare\": " + str.tostring(exhaustionMaxBodyShare) + ",\n" +
+     "  \"exhaustionMinScore\": " + str.tostring(exhaustionMinScore) + ",\n" +
+     "  \"exhaustionRequireCvdDivergence\": " + boolText(exhaustionRequireCvdDivergence) + ",\n" +
+     "  \"exhaustionRequireConfirmation\": " + boolText(exhaustionRequireConfirmation) + ",\n" +
+     "  \"exhaustionConfirmationBars\": " + str.tostring(exhaustionConfirmationBars) + ",\n" +
+     "  \"exhaustionConfirmationMode\": \"" + exhaustionConfirmationMode + "\",\n"
+string settingsVpExport =
+     "  \"exhaustionVpMode\": \"" + exhaustionVpMode + "\",\n" +
+     "  \"exhaustionUseVpPoc\": " + boolText(exhaustionUseVpPoc) + ",\n" +
+     "  \"exhaustionUseVpValueArea\": " + boolText(exhaustionUseVpValueArea) + ",\n" +
+     "  \"sessionVpRows\": " + str.tostring(sessionVpRows) + ",\n" +
+     "  \"sessionVpValueAreaPercent\": " + str.tostring(sessionVpValueAreaPercent) + ",\n" +
+     "  \"sessionVpProximityTicks\": " + str.tostring(sessionVpProximityTicks) + ",\n" +
+     "  \"sessionVpMaxBars\": " + str.tostring(sessionVpMaxBars) + ",\n" +
+     "  \"showPreviousSessionVpLevels\": " + boolText(showPreviousSessionVpLevels) + ",\n"
+string settingsContextExport =
+     "  \"signalVwapFilterMode\": \"" + signalVwapFilterMode + "\",\n" +
+     "  \"signalVwapStdevLength\": " + str.tostring(signalVwapStdevLength) + ",\n" +
+     "  \"signalVwapStdevMultiplier\": " + str.tostring(signalVwapStdevMultiplier) + ",\n" +
+     "  \"signalLevelFilterMode\": \"" + signalLevelFilterMode + "\",\n" +
+     "  \"signalLevelProximityTicks\": " + str.tostring(signalLevelProximityTicks) + ",\n" +
+     "  \"showFailedAbsorption\": " + boolText(showFailedAbsorption) + ",\n" +
+     "  \"failedAbsorptionBars\": " + str.tostring(failedAbsorptionBars) + ",\n" +
+     "  \"failedAbsorptionBreakTicks\": " + str.tostring(failedAbsorptionBreakTicks) + ",\n"
+string settingsStrategyExport =
+     "  \"strategyDirection\": \"" + strategyDirection + "\",\n" +
+     "  \"strategySizingMode\": \"" + strategySizingMode + "\",\n" +
+     "  \"strategyBaseOrderQuantity\": " + str.tostring(strategyOrderQty) + ",\n" +
+     "  \"strategyLeverage\": " + str.tostring(strategyLeverage) + ",\n" +
+     "  \"strategyContractNotional\": " + str.tostring(strategyContractNotional) + ",\n" +
+     "  \"strategyEquityInSymbolCurrency\": " + str.tostring(strategyEquityInSymbolCurrency) + ",\n" +
+     "  \"strategyEquityLeverageQuantity\": " + str.tostring(strategyEquityLeverageQty) + ",\n" +
+     "  \"strategyFixedOrderQuantity\": " + str.tostring(strategyFixedTradeQty) + ",\n" +
+     "  \"strategyEffectiveOrderQuantity\": " + str.tostring(strategyTradeQty) + ",\n" +
+     "  \"strategyProcessOrdersOnClose\": false,\n" +
+     "  \"strategyCalcOnOrderFills\": true,\n" +
+     "  \"strategyUseBarMagnifier\": true,\n" +
+     "  \"strategyMarginLongPercent\": 0,\n" +
+     "  \"strategyMarginShortPercent\": 0,\n" +
+     "  \"strategyLongOnBuyAbsorption\": " + boolText(strategyLongOnBuyAbsorption) + ",\n" +
+     "  \"strategyLongOnSellingExhaustion\": " + boolText(strategyLongOnSellingExhaustion) + ",\n" +
+     "  \"strategyShortOnSellAbsorption\": " + boolText(strategyShortOnSellAbsorption) + ",\n" +
+     "  \"strategyShortOnBuyingExhaustion\": " + boolText(strategyShortOnBuyingExhaustion) + ",\n" +
+     "  \"strategyTradeExhaustion\": " + boolText(strategyTradeExhaustion) + ",\n" +
+     "  \"strategyTradeFailedAbsorption\": " + boolText(strategyTradeFailedAbsorption) + ",\n" +
+     "  \"strategyStopLossMode\": \"" + strategyStopMode + "\",\n" +
+     "  \"strategySignalStopBufferTicks\": " + str.tostring(strategyStopBufferTicks) + ",\n" +
+     "  \"strategyAtrLength\": " + str.tostring(strategyAtrLength) + ",\n" +
+     "  \"strategyStopAtrMultiplier\": " + str.tostring(strategyStopAtrMultiplier) + ",\n" +
+     "  \"strategyStopLossTicks\": " + str.tostring(strategyStopLossTicks) + ",\n" +
+     "  \"strategyStopLossPercent\": " + str.tostring(strategyStopLossPercent) + ",\n" +
+     "  \"strategyTakeProfitMode\": \"" + strategyTakeProfitMode + "\",\n" +
+     "  \"strategyTakeProfitRewardRisk\": " + str.tostring(strategyRewardRisk) + ",\n" +
+     "  \"strategyTakeProfitAtrMultiplier\": " + str.tostring(strategyTakeProfitAtrMultiplier) + ",\n" +
+     "  \"strategyTakeProfitTicks\": " + str.tostring(strategyTakeProfitTicks) + ",\n" +
+     "  \"strategyTakeProfitPercent\": " + str.tostring(strategyTakeProfitPercent) + ",\n" +
+     "  \"strategyExitOnOppositeSignal\": " + boolText(strategyExitOnOppositeSignal) + ",\n" +
+     "  \"strategyReverseOnOppositeSignal\": " + boolText(strategyReverseOnOppositeSignal) + ",\n" +
+     "  \"strategyOnlyEnterWhenFlat\": " + boolText(strategyOnlyEnterWhenFlat) + ",\n" +
+     "  \"strategyLifelineEnabled\": " + boolText(strategyLifelineEnabled) + ",\n" +
+     "  \"strategyLifelineMode\": \"" + strategyLifelineMode + "\",\n" +
+     "  \"strategyLifelineMaxDrawdown\": " + str.tostring(strategyLifelineMaxDrawdown) + ",\n" +
+     "  \"strategyLifelinePeakEquity\": " + str.tostring(strategyLifelinePeakEquity) + ",\n" +
+     "  \"strategyLifelineDrawdownCash\": " + str.tostring(strategyLifelineDrawdownCash) + ",\n" +
+     "  \"strategyLifelineDrawdownPercent\": " + str.tostring(strategyLifelineDrawdownPercent) + ",\n" +
+     "  \"strategyLifelineTripped\": " + boolText(strategyLifelineTripped) + ",\n" +
+     "  \"strategySmartLifelineEnabled\": " + boolText(strategySmartLifelineEnabled) + ",\n" +
+     "  \"strategySmartBreakevenAfterR\": " + str.tostring(strategySmartBreakevenAfterR) + ",\n" +
+     "  \"strategySmartBreakevenOffsetTicks\": " + str.tostring(strategySmartBreakevenOffsetTicks) + ",\n" +
+     "  \"strategySmartLossStreakPause\": " + str.tostring(strategySmartLossStreakPause) + ",\n" +
+     "  \"strategySmartCooldownBars\": " + str.tostring(strategySmartCooldownBars) + ",\n" +
+     "  \"strategySmartClosedLossStreak\": " + str.tostring(strategySmartClosedLossStreak) + ",\n" +
+     "  \"strategySmartCooldownUntilBar\": " + str.tostring(strategySmartCooldownUntilBar) + ",\n" +
+     "  \"strategySmartCooldownActive\": " + boolText(strategySmartCooldownActive) + ",\n" +
+     "  \"strategyTradeInitialRisk\": " + str.tostring(strategyTradeInitialRisk) + ",\n" +
+     "  \"strategyTradeBestFavorableDistance\": " + str.tostring(strategyTradeBestFavorableDistance) + ",\n" +
+     "  \"strategyStopFromTargetValid\": " + boolText(strategyStopFromTargetValid) + ",\n" +
+     "  \"showStrategySignalsOnChart\": " + boolText(showStrategySignalsOnChart) + ",\n" +
+     "  \"showStrategyTpSlZonesOnChart\": " + boolText(showStrategyTpSlZonesOnChart) + ",\n" +
+     "  \"showDebugTable\": " + boolText(showDebugTable) + ",\n" +
+     "  \"strategyMaxBarsInTrade\": " + str.tostring(strategyMaxBarsInTrade) + "\n" +
+     "}"
+string settingsExportText = settingsCoreExport + settingsAbsorptionExport + settingsExhaustionExport + settingsVpExport + settingsContextExport + settingsStrategyExport
+bool updateStatusPanels = barstate.islastconfirmedhistory or barstate.isrealtime
+
+var table settingsExportTable = table.new(position.top_right, 1, 1, border_width = 1)
+if updateStatusPanels
+    table.cell(
+         settingsExportTable,
+         0,
+         0,
+         showSettingsExport ? settingsExportText : "",
+         text_color = showSettingsExport ? color.white : color.new(color.white, 100),
+         bgcolor = showSettingsExport ? color.new(color.black, 5) : color.new(color.black, 100),
+         text_size = size.tiny,
+         text_halign = text.align_left
+     )
+
+string debugText =
+     "ABS B/S score: " + scoreText(buyAbsorptionScore) + "/" + scoreText(sellAbsorptionScore) + "\n" +
+     "EXH B/S score: " + scoreText(buyExhaustionScore) + "/" + scoreText(sellExhaustionScore) + "\n" +
+     "Context bull/bear: " + shortBoolText(bullishContextPass) + "/" + shortBoolText(bearishContextPass) + "\n" +
+     "VWAP bull/bear: " + shortBoolText(bullishVwapContext) + "/" + shortBoolText(bearishVwapContext) + " @ " + priceText(signalVwap) + "\n" +
+     "Level bull/bear: " + shortBoolText(bullishLevelContext) + "/" + shortBoolText(bearishLevelContext) + "\n" +
+     "VP buy/sell: " + shortBoolText(buyExhaustionVpReaction) + "/" + shortBoolText(sellExhaustionVpReaction) + "\n" +
+     "CVD div buy/sell: " + shortBoolText(buyExhaustionCvdDivergence) + "/" + shortBoolText(sellExhaustionCvdDivergence) + "\n" +
+     "Failed ABS B/S: " + shortBoolText(failedBuyAbsorption) + "/" + shortBoolText(failedSellAbsorption) + "\n" +
+     "Strategy bull/bear: " + shortBoolText(strategyBullishSignal) + "/" + shortBoolText(strategyBearishSignal) + "\n" +
+     "Entry L/S: " + shortBoolText(strategyLongEntry) + "/" + shortBoolText(strategyShortEntry) + "\n" +
+     "Risk allows: " + shortBoolText(strategyRiskAllowsEntry)
+
+var table debugTable = table.new(position.bottom_right, 1, 1, border_width = 1)
+if updateStatusPanels
+    table.cell(
+         debugTable,
+         0,
+         0,
+         showDebugTable ? debugText : "",
+         text_color = showDebugTable ? color.white : color.new(color.white, 100),
+         bgcolor = showDebugTable ? color.new(color.black, 5) : color.new(color.black, 100),
+         text_size = size.tiny,
+         text_halign = text.align_left
+     )
+
+var bool settingsExportAlertSent = false
+if not sendSettingsExportAlert
+    settingsExportAlertSent := false
+
+if sendSettingsExportAlert and not settingsExportAlertSent and updateStatusPanels
+    alert(settingsExportText, alert.freq_once_per_bar)
+    settingsExportAlertSent := true
+
+formatSigned(float value) =>
+    na(value) ? "" : value > 0 ? "+" + str.tostring(value, format.volume) : str.tostring(value, format.volume)
+
+valueColor(float value) =>
+    value > 0 ? color.lime : value < 0 ? color.red : color.gray
+
+textSize =
+     textSizeInput == "Tiny" ? size.tiny :
+     textSizeInput == "Small" ? size.small :
+     textSizeInput == "Normal" ? size.normal :
+     size.large
+bool showText = hasFootprint and bar_index >= last_bar_index - displayBars + 1
+color totalVolumeColor = highTotalVolume ? color.orange : color.silver
+color paneHighlightColor =
+     showAbsorption and sellAbsorption ? color.new(color.red, 86) :
+     showAbsorption and buyAbsorption ? color.new(color.aqua, 86) :
+     highlightHighVolume and highTotalVolume ? color.new(color.orange, 90) :
+     na
+
+bgcolor(paneHighlightColor, title = "Pane signal highlight")
+
+// Invisible anchors keep the pane scaled around the three text rows.
+plot(2.8, "Top anchor", color.new(color.gray, 100))
+plot(-0.8, "Bottom anchor", color.new(color.gray, 100))
+
+hline(2, "Total volume", color.new(color.gray, 80), hline.style_dotted)
+hline(1, "Delta", color.new(color.gray, 80), hline.style_dotted)
+hline(0, "CVD", color.new(color.gray, 80), hline.style_dotted)
+
+plot(showPreviousSessionVpLevels ? previousSessionPoc : na, "Previous session POC", color.new(color.yellow, 0), linewidth = 1, style = plot.style_linebr, force_overlay = true)
+plot(showPreviousSessionVpLevels ? previousSessionVah : na, "Previous session VAH", color.new(color.purple, 10), linewidth = 1, style = plot.style_linebr, force_overlay = true)
+plot(showPreviousSessionVpLevels ? previousSessionVal : na, "Previous session VAL", color.new(color.purple, 10), linewidth = 1, style = plot.style_linebr, force_overlay = true)
+
+plotshape(buyAbsorptionSignal ? -0.35 : na, "Buy absorption", shape.triangleup, location.absolute, buyAbsorptionColor, offset = absorptionSignalOffset, text = "ABS", textcolor = color.white, size = size.tiny, show_last = displayBars)
+plotshape(sellAbsorptionSignal ? 2.35 : na, "Sell absorption", shape.triangledown, location.absolute, sellAbsorptionColor, offset = absorptionSignalOffset, text = "ABS", textcolor = color.white, size = size.tiny, show_last = displayBars)
+
+plotshape(buyExhaustionSignal ? 2.6 : na, "Buying exhaustion", shape.diamond, location.absolute, buyExhaustionColor, offset = exhaustionSignalOffset, text = "EXH", textcolor = color.white, size = size.tiny, show_last = displayBars)
+plotshape(sellExhaustionSignal ? -0.6 : na, "Selling exhaustion", shape.diamond, location.absolute, sellExhaustionColor, offset = exhaustionSignalOffset, text = "EXH", textcolor = color.white, size = size.tiny, show_last = displayBars)
+
+plotshape(showAbsorptionOnChart and buyAbsorptionSignal, "Buy absorption chart", shape.triangleup, location.belowbar, buyAbsorptionColor, offset = absorptionSignalOffset, text = "ABS", textcolor = color.white, size = size.tiny, show_last = displayBars, force_overlay = true)
+plotshape(showAbsorptionOnChart and sellAbsorptionSignal, "Sell absorption chart", shape.triangledown, location.abovebar, sellAbsorptionColor, offset = absorptionSignalOffset, text = "ABS", textcolor = color.white, size = size.tiny, show_last = displayBars, force_overlay = true)
+
+plotshape(showExhaustionOnChart and buyExhaustionSignal, "Buying exhaustion chart", shape.diamond, location.abovebar, buyExhaustionColor, offset = exhaustionSignalOffset, text = "EXH", textcolor = color.white, size = size.tiny, show_last = displayBars, force_overlay = true)
+plotshape(showExhaustionOnChart and sellExhaustionSignal, "Selling exhaustion chart", shape.diamond, location.belowbar, sellExhaustionColor, offset = exhaustionSignalOffset, text = "EXH", textcolor = color.white, size = size.tiny, show_last = displayBars, force_overlay = true)
+
+plotshape(showFailedAbsorption and failedBuyAbsorption, "Failed buy absorption chart", shape.xcross, location.abovebar, color.red, text = "FABS", textcolor = color.white, size = size.tiny, show_last = displayBars, force_overlay = true)
+plotshape(showFailedAbsorption and failedSellAbsorption, "Failed sell absorption chart", shape.xcross, location.belowbar, color.lime, text = "FABS", textcolor = color.white, size = size.tiny, show_last = displayBars, force_overlay = true)
+
+plotshape(showStrategySignalsOnChart and strategyLongEntry, "Strategy long entry", shape.arrowup, location.belowbar, color.lime, text = "LONG", textcolor = color.lime, size = size.tiny, force_overlay = true)
+plotshape(showStrategySignalsOnChart and strategyShortEntry, "Strategy short entry", shape.arrowdown, location.abovebar, color.red, text = "SHORT", textcolor = color.red, size = size.tiny, force_overlay = true)
+
+var array<label> footprintTextLabels = array.new<label>(0)
+
+if showText
+    label totalVolumeLabel = label.new(
+         x = bar_index,
+         y = 2,
+         text = str.tostring(totalVolume, format.volume),
+         xloc = xloc.bar_index,
+         yloc = yloc.price,
+         style = label.style_none,
+         textcolor = totalVolumeColor,
+         size = textSize
+     )
+    array.push(footprintTextLabels, totalVolumeLabel)
+    label deltaVolumeLabel = label.new(
+         x = bar_index,
+         y = 1,
+         text = formatSigned(deltaVolume),
+         xloc = xloc.bar_index,
+         yloc = yloc.price,
+         style = label.style_none,
+         textcolor = valueColor(deltaVolume),
+         size = textSize
+     )
+    array.push(footprintTextLabels, deltaVolumeLabel)
+    label cvdLabel = label.new(
+         x = bar_index,
+         y = 0,
+         text = formatSigned(cvd),
+         xloc = xloc.bar_index,
+         yloc = yloc.price,
+         style = label.style_none,
+         textcolor = valueColor(cvd),
+         size = textSize
+     )
+    array.push(footprintTextLabels, cvdLabel)
+
+while array.size(footprintTextLabels) > (showText ? displayBars * 3 : 0)
+    label.delete(array.shift(footprintTextLabels))
